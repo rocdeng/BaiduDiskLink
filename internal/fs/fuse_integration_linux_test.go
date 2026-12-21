@@ -198,3 +198,84 @@ func TestFUSEMountSurvivesConcurrentLookupsAndMetadataChanges(t *testing.T) {
 		t.Fatalf("%d filesystem operations failed, first: %v", failures.Load(), firstErr.Load())
 	}
 }
+
+// renameClient 模拟网盘目录改名：fsid 不变，名字/路径变化，旧路径 list 返回 -9 类错误。
+type renameClient struct {
+	baidu.StaticClient
+	mu      sync.Mutex
+	renamed bool
+}
+
+func (c *renameClient) List(path string) ([]baidu.RemoteEntry, error) {
+	c.mu.Lock()
+	renamed := c.renamed
+	c.mu.Unlock()
+	name := "洛奇1（1976）内嵌简英双语字幕 1080P"
+	if renamed {
+		name = "洛奇1"
+	}
+	switch path {
+	case "/Videos":
+		return []baidu.RemoteEntry{{FSID: "50", ServerName: name, Path: "/Videos/" + name, IsDir: true}}, nil
+	case "/Videos/" + name:
+		return []baidu.RemoteEntry{{FSID: "51", ServerName: "a.mkv", Path: "/Videos/" + name + "/a.mkv", Size: 1 << 20, ServerMTime: 1}}, nil
+	}
+	return nil, fmt.Errorf("baidu list failed: code=-9 message=path not exist")
+}
+
+func TestFUSERenamedDirectoryWithSameFSIDIsReadableUnderNewName(t *testing.T) {
+	if os.Getenv("BAIDUDISKLINK_FUSE_IT") == "" {
+		t.Skip("set BAIDUDISKLINK_FUSE_IT=1 to run the real FUSE integration test")
+	}
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		t.Skip("/dev/fuse not available")
+	}
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "meta.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbStore, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbStore.Close()
+	if err := dbStore.EnsureRoot(); err != nil {
+		t.Fatal(err)
+	}
+	client := &renameClient{}
+	reader := remote.NewReader(client)
+	filesystem := NewFilesystem(dbStore, reader, nil, "/Videos")
+	filesystem.SetMetadataTTL(time.Hour)
+	if err := filesystem.RefreshRootOnly(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mountPath := t.TempDir()
+	server, err := Mount(mountPath, filesystem, MountOptions{AllowOther: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Unmount() }()
+	if err := server.WaitMount(); err != nil {
+		t.Fatal(err)
+	}
+
+	oldDir := filepath.Join(mountPath, "洛奇1（1976）内嵌简英双语字幕 1080P")
+	if _, err := os.ReadDir(oldDir); err != nil {
+		t.Fatalf("改名前应可读: %v", err)
+	}
+	client.mu.Lock()
+	client.renamed = true
+	client.mu.Unlock()
+	// 直接调用 refreshRoot：挂载时后台的 RefreshAll 可能持有刷新令牌，RefreshRootOnly 会静默跳过。
+	if err := filesystem.refreshRoot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	newDir := filepath.Join(mountPath, "洛奇1")
+	entries, err := os.ReadDir(newDir)
+	if err != nil {
+		t.Fatalf("改名后新名字应可读（复用了旧节点的旧路径）: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "a.mkv" {
+		t.Fatalf("unexpected entries: %v", entries)
+	}
+}

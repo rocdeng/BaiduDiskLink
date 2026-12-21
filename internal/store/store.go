@@ -357,7 +357,8 @@ func deleteRemovedSubtrees(tx *sql.Tx, parentID string, entries []Entry) error {
 	}
 	for _, path := range removed {
 		prefix := strings.TrimRight(path, "/") + "/"
-		if _, err := tx.Exec(`delete from entries where substr(path, 1, ?) = ?`, len(prefix), prefix); err != nil {
+		// substr/length 在 SQLite 中按字符计数；不能传 Go 的 len()（字节数），否则中文路径永远匹配不上。
+		if _, err := tx.Exec(`delete from entries where substr(path, 1, length(?)) = ?`, prefix, prefix); err != nil {
 			return err
 		}
 	}
@@ -391,7 +392,7 @@ func (s *Store) DeletePath(path string) error {
 	defer s.writeMu.Unlock()
 	// 用前缀比较而不是 LIKE，避免路径中的 % 或 _ 被当作通配符误删兄弟目录。
 	prefix := strings.TrimRight(path, "/") + "/"
-	_, err := s.db.Exec(`delete from entries where path = ? or substr(path, 1, ?) = ?`, path, len(prefix), prefix)
+	_, err := s.db.Exec(`delete from entries where path = ? or substr(path, 1, length(?)) = ?`, path, prefix, prefix)
 	return err
 }
 

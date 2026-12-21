@@ -8,7 +8,6 @@ import (
 	"math"
 	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -252,11 +251,11 @@ func (f *Filesystem) Readdir(ctx context.Context) (goFs.DirStream, syscall.Errno
 		return goFs.NewListDirStream(nil), 0
 	}
 	if err := f.ensureDirLoaded(f.rootPath, "0", true); err != nil {
-		return nil, syscall.EIO
+		return nil, eio("readdir", f.rootPath, "0", err)
 	}
 	children, err := f.store.ListChildren(f.rootPath)
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, eio("readdir(list children)", f.rootPath, "0", err)
 	}
 	return goFs.NewListDirStream(dirEntries(children)), 0
 }
@@ -269,17 +268,23 @@ func (f *Filesystem) Lookup(ctx context.Context, name string, out *fuse.EntryOut
 		return nil, syscall.ENOENT
 	}
 	if err := f.ensureDirLoaded(f.rootPath, "0", true); err != nil {
-		return nil, syscall.EIO
+		return nil, eio("lookup "+name, f.rootPath, "0", err)
 	}
 	child, err := f.store.GetChild("0", name)
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, eio("lookup(get child) "+name, f.rootPath, "0", err)
 	}
 	if child == nil {
 		f.markMissing(JoinPath(f.rootPath, name))
 		return nil, syscall.ENOENT
 	}
 	return f.lookupInode(ctx, &f.Inode, *child, out), 0
+}
+
+// eio 记录一次返回 EIO 的 FUSE 失败（操作、路径、fsid、原因）并返回 EIO，避免静默失败。
+func eio(op, path, fsid string, err error) syscall.Errno {
+	log.Printf("fuse %s failed path=%q fsid=%q: %v", op, path, fsid, err)
+	return syscall.EIO
 }
 
 type dirFreshness uint8
@@ -504,8 +509,11 @@ func (f *Filesystem) newEntryInode(ctx context.Context, e store.Entry, out *fuse
 }
 
 // lookupInode 为 Lookup 返回子节点：
-//   - inode 号由 fsid 推导、Gen 由 size/mtime 推导，同一未变化文件始终对应同一个 inode，
+//   - inode 号由 fsid+路径推导、Gen 由 size/mtime 推导，同一未变化文件始终对应同一个 inode，
 //     go-fuse 会自动复用已存在的节点，内核页缓存（FOPEN_KEEP_CACHE）因此能命中；
+//   - 路径参与 inode 号：目录/文件在网盘改名后 fsid 不变但路径变了，必须得到新的 inode。
+//     否则 go-fuse 在 Lookup 返回后（addNewChild）会用 StableAttr 相同的旧节点替换新节点，
+//     旧节点里记录的还是旧路径，Readdir 会拿旧路径问百度得到 -9，表现为 I/O error；
 //   - 使用非持久 inode，内核 FORGET 后即可回收，避免反复扫库导致 inode 无限增长；
 //   - 文件内容变化（Gen 变化）时，解除旧节点的持久标记，让其可被回收。
 func (f *Filesystem) lookupInode(ctx context.Context, parent *goFs.Inode, e store.Entry, out *fuse.EntryOut) *goFs.Inode {
@@ -513,11 +521,18 @@ func (f *Filesystem) lookupInode(ctx context.Context, parent *goFs.Inode, e stor
 	f.fillEntryOut(e, stable.Mode, out)
 	if existing := parent.GetChild(e.Name); existing != nil {
 		if existing.StableAttr() == stable {
+			refreshNodeEntry(existing, e)
 			return existing
 		}
 		existing.ForgetPersistent()
 	}
 	return parent.NewInode(ctx, &entryNode{Filesystem: f, entry: e}, stable)
+}
+
+func refreshNodeEntry(inode *goFs.Inode, e store.Entry) {
+	if node, ok := inode.Operations().(*entryNode); ok {
+		node.setEntry(e)
+	}
 }
 
 // stableAttrFor 根据元数据生成稳定的 inode 标识。
@@ -528,10 +543,9 @@ func stableAttrFor(e store.Entry) goFs.StableAttr {
 	}
 	hash := fnv.New64a()
 	_, _ = hash.Write([]byte(e.FSID))
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write([]byte(e.Path))
 	ino := hash.Sum64()
-	if parsed, err := strconv.ParseUint(e.FSID, 10, 64); err == nil && parsed < math.MaxUint64-2 {
-		ino = parsed + 2
-	}
 	// 0、1（根）与 ^0 是 go-fuse 保留值。
 	if ino <= 1 || ino == math.MaxUint64 {
 		ino = 2
@@ -585,7 +599,25 @@ func dirEntries(children []store.Entry) []fuse.DirEntry {
 type entryNode struct {
 	goFs.Inode
 	Filesystem *Filesystem
+	entryMu    sync.RWMutex
 	entry      store.Entry
+}
+
+// cur 返回节点当前元数据的快照。
+func (n *entryNode) cur() store.Entry {
+	if n == nil {
+		return store.Entry{}
+	}
+	n.entryMu.RLock()
+	defer n.entryMu.RUnlock()
+	return n.entry
+}
+
+// setEntry 用最新元数据覆盖节点（仅用于 StableAttr 相同、路径也相同的已有节点，例如目录 mtime 变化）。
+func (n *entryNode) setEntry(e store.Entry) {
+	n.entryMu.Lock()
+	n.entry = e
+	n.entryMu.Unlock()
 }
 
 var _ = (goFs.NodeGetattrer)((*entryNode)(nil))
@@ -596,10 +628,11 @@ var _ = (goFs.NodeUnlinker)((*entryNode)(nil))
 var _ = (goFs.NodeRmdirer)((*entryNode)(nil))
 
 func (n *entryNode) Getattr(ctx context.Context, fh goFs.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	if n.entry.IsDir {
+	entry := n.cur()
+	if entry.IsDir {
 		out.Mode = syscall.S_IFDIR | n.Filesystem.dirMode()
 		out.Gid = n.Filesystem.primaryGID
-		t := inodeTime(n.entry.MTM)
+		t := inodeTime(entry.MTM)
 		out.Mtime = uint64(t.Unix())
 		out.Atime = out.Mtime
 		out.Ctime = out.Mtime
@@ -609,48 +642,50 @@ func (n *entryNode) Getattr(ctx context.Context, fh goFs.FileHandle, out *fuse.A
 	}
 	out.Mode = syscall.S_IFREG | n.Filesystem.fileMode()
 	out.Gid = n.Filesystem.primaryGID
-	t := inodeTime(n.entry.MTM)
+	t := inodeTime(entry.MTM)
 	out.Mtime = uint64(t.Unix())
 	out.Atime = out.Mtime
 	out.Ctime = out.Mtime
-	out.Size = uint64(n.entry.Size)
-	out.Blocks = (uint64(n.entry.Size) + 511) / 512
+	out.Size = uint64(entry.Size)
+	out.Blocks = (uint64(entry.Size) + 511) / 512
 	return 0
 }
 
 func (n *entryNode) Readdir(ctx context.Context) (goFs.DirStream, syscall.Errno) {
+	entry := n.cur()
 	if n == nil || n.Filesystem == nil || n.Filesystem.store == nil {
 		return goFs.NewListDirStream(nil), 0
 	}
-	if n.entry.IsDir {
-		if err := n.Filesystem.ensureDirLoaded(n.entry.Path, n.entry.FSID, false); err != nil {
-			return nil, syscall.EIO
+	if entry.IsDir {
+		if err := n.Filesystem.ensureDirLoaded(entry.Path, entry.FSID, false); err != nil {
+			return nil, eio("readdir", entry.Path, entry.FSID, err)
 		}
 	}
-	children, err := n.Filesystem.store.ListChildren(n.entry.Path)
+	children, err := n.Filesystem.store.ListChildren(entry.Path)
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, eio("readdir(list children)", entry.Path, entry.FSID, err)
 	}
 	return goFs.NewListDirStream(dirEntries(children)), 0
 }
 
 func (n *entryNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*goFs.Inode, syscall.Errno) {
+	entry := n.cur()
 	if n == nil || n.Filesystem == nil || n.Filesystem.store == nil {
 		return nil, syscall.ENOENT
 	}
-	childPath := JoinPath(n.entry.Path, name)
+	childPath := JoinPath(entry.Path, name)
 	if n.Filesystem.negative != nil && n.Filesystem.negative.IsMissing(childPath) {
 		return nil, syscall.ENOENT
 	}
-	if !n.entry.IsDir {
+	if !entry.IsDir {
 		return nil, syscall.ENOTDIR
 	}
-	if err := n.Filesystem.ensureDirLoaded(n.entry.Path, n.entry.FSID, false); err != nil {
-		return nil, syscall.EIO
+	if err := n.Filesystem.ensureDirLoaded(entry.Path, entry.FSID, false); err != nil {
+		return nil, eio("lookup "+name, entry.Path, entry.FSID, err)
 	}
-	child, err := n.Filesystem.store.GetChild(n.entry.FSID, name)
+	child, err := n.Filesystem.store.GetChild(entry.FSID, name)
 	if err != nil {
-		return nil, syscall.EIO
+		return nil, eio("lookup(get child) "+name, entry.Path, entry.FSID, err)
 	}
 	if child == nil {
 		n.Filesystem.markMissing(childPath)
@@ -668,10 +703,11 @@ func (n *entryNode) Rmdir(ctx context.Context, name string) syscall.Errno {
 }
 
 func (n *entryNode) deleteChild(ctx context.Context, name string, wantDir bool) syscall.Errno {
+	entry := n.cur()
 	if n == nil || n.Filesystem == nil || n.Filesystem.store == nil || n.Filesystem.remote == nil {
 		return syscall.EIO
 	}
-	return n.Filesystem.deleteChild(ctx, n.entry.Path, name, wantDir)
+	return n.Filesystem.deleteChild(ctx, entry.Path, name, wantDir)
 }
 
 func (f *Filesystem) deleteChild(ctx context.Context, parentPath string, name string, wantDir bool) syscall.Errno {
@@ -683,7 +719,7 @@ func (f *Filesystem) deleteChild(ctx context.Context, parentPath string, name st
 	}
 	children, err := f.store.ListChildren(parentPath)
 	if err != nil {
-		return syscall.EIO
+		return eio("delete(list children)", parentPath, "", err)
 	}
 	var target *store.Entry
 	for _, child := range children {
@@ -815,10 +851,11 @@ func (f *Filesystem) markMissing(path string) {
 }
 
 func (n *entryNode) Read(ctx context.Context, fh goFs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	entry := n.cur()
 	if n == nil || n.Filesystem == nil || n.Filesystem.remote == nil {
 		return fuse.ReadResultData(nil), 0
 	}
-	if n.entry.Size > 0 && off >= n.entry.Size {
+	if entry.Size > 0 && off >= entry.Size {
 		return fuse.ReadResultData(nil), 0
 	}
 	if handle, ok := fh.(*entryFileHandle); ok {
@@ -829,39 +866,39 @@ func (n *entryNode) Read(ctx context.Context, fh goFs.FileHandle, dest []byte, o
 			data, err = streamHandle.ReadAt(ctx, off, int64(len(dest)))
 			handle.setStrategy("stream-manager")
 		} else {
-			data, err = n.Filesystem.remote.ReadRange(ctx, n.entry.FSID, off, int64(len(dest)))
+			data, err = n.Filesystem.remote.ReadRange(ctx, entry.FSID, off, int64(len(dest)))
 			handle.setStrategy("remote-range")
 		}
 		elapsed := time.Since(startedAt)
 		strategy := handle.strategy()
 		if elapsed >= slowFuseReadThreshold {
-			n.Filesystem.recordSlowRead(n.entry.Path, n.entry.FSID, off, len(dest), len(data), elapsed, strategy)
+			n.Filesystem.recordSlowRead(entry.Path, entry.FSID, off, len(dest), len(data), elapsed, strategy)
 		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
-				n.Filesystem.recordCanceledRead(n.entry.Path, n.entry.FSID, off, len(dest))
+				n.Filesystem.recordCanceledRead(entry.Path, entry.FSID, off, len(dest))
 				if ctx.Err() != nil {
 					// 内核因调用进程收到信号而中断了请求：返回 EINTR 让内核/调用方重试，
 					// 返回 EIO 会让预读页被标记为错误，播放器随即读到 I/O error。
 					return nil, syscall.EINTR
 				}
 			} else {
-				log.Printf("fuse read failed path=%q fsid=%q offset=%d length=%d: %v", n.entry.Path, n.entry.FSID, off, len(dest), err)
+				log.Printf("fuse read failed path=%q fsid=%q offset=%d length=%d: %v", entry.Path, entry.FSID, off, len(dest), err)
 			}
 			return nil, syscall.EIO
 		}
 		n.traceRead(off, len(dest), len(data), strategy)
 		return fuse.ReadResultData(data), 0
 	}
-	if n.entry.Size > 0 && len(dest) > 0 {
-		if data, ok := n.Filesystem.remote.ReadCachedWindow(n.entry.FSID, off, int64(len(dest))); ok {
+	if entry.Size > 0 && len(dest) > 0 {
+		if data, ok := n.Filesystem.remote.ReadCachedWindow(entry.FSID, off, int64(len(dest))); ok {
 			n.traceRead(off, len(dest), len(data), "global-cache")
 			return fuse.ReadResultData(data), 0
 		}
 	}
-	data, err := n.Filesystem.remote.ReadRange(ctx, n.entry.FSID, off, int64(len(dest)))
+	data, err := n.Filesystem.remote.ReadRange(ctx, entry.FSID, off, int64(len(dest)))
 	if err != nil {
-		log.Printf("fuse read failed path=%q fsid=%q offset=%d length=%d: %v", n.entry.Path, n.entry.FSID, off, len(dest), err)
+		log.Printf("fuse read failed path=%q fsid=%q offset=%d length=%d: %v", entry.Path, entry.FSID, off, len(dest), err)
 		return nil, syscall.EIO
 	}
 	n.traceRead(off, len(dest), len(data), "node-range")
@@ -869,13 +906,14 @@ func (n *entryNode) Read(ctx context.Context, fh goFs.FileHandle, dest []byte, o
 }
 
 func (n *entryNode) traceRead(off int64, requested, returned int, strategy string) {
+	entry := n.cur()
 	if n == nil || n.Filesystem == nil || !n.Filesystem.traceReads {
 		return
 	}
 	if !shouldTraceRead(off, strategy, requested, returned) {
 		return
 	}
-	log.Printf("fuse read path=%q fsid=%q offset=%d requested=%d returned=%d strategy=%s", n.entry.Path, n.entry.FSID, off, requested, returned, strategy)
+	log.Printf("fuse read path=%q fsid=%q offset=%d requested=%d returned=%d strategy=%s", entry.Path, entry.FSID, off, requested, returned, strategy)
 }
 
 func shouldTraceRead(off int64, strategy string, requested, returned int) bool {
@@ -890,14 +928,15 @@ func (n *entryNode) Opendir(ctx context.Context) syscall.Errno {
 }
 
 func (n *entryNode) Open(ctx context.Context, openFlags uint32) (fh goFs.FileHandle, fuseFlags uint32, errno syscall.Errno) {
-	if n.entry.IsDir {
+	entry := n.cur()
+	if entry.IsDir {
 		return nil, 0, syscall.EISDIR
 	}
 	if n.Filesystem != nil && n.Filesystem.stream != nil {
-		file := streamFile(n.entry)
+		file := streamFile(entry)
 		streamHandle := n.Filesystem.stream.Open(file)
 		if streamHandle == nil {
-			return nil, 0, syscall.EIO
+			return nil, 0, eio("open", entry.Path, entry.FSID, errors.New("stream manager unavailable or closed"))
 		}
 		return &entryFileHandle{streamHandle: streamHandle}, fuse.FOPEN_KEEP_CACHE, 0
 	}

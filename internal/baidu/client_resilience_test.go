@@ -224,4 +224,3 @@ func TestReadRangeAbortsTricklingSlowConnection(t *testing.T) {
 		t.Fatalf("slow trickling connection was not aborted promptly: %s", elapsed)
 	}
 }
-

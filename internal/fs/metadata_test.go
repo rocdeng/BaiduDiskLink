@@ -1,7 +1,11 @@
 package fs
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -147,23 +151,30 @@ func TestLookupFindsChildByIndexedQuery(t *testing.T) {
 }
 
 func TestStableAttrIsDerivedFromMetadata(t *testing.T) {
-	file := store.Entry{FSID: "12345", Size: 100, MTM: 7}
+	file := store.Entry{FSID: "12345", Path: "/a/b.mkv", Size: 100, MTM: 7}
 	first := stableAttrFor(file)
 	if first != stableAttrFor(file) {
 		t.Fatal("same metadata must yield the same inode identity")
 	}
-	if first.Ino != 12347 {
-		t.Fatalf("expected inode derived from fsid, got %d", first.Ino)
+	if first.Ino <= 1 || first.Reserved() {
+		t.Fatalf("inode must not be reserved: %#v", first)
 	}
 	changed := file
 	changed.Size = 200
 	if stableAttrFor(changed) == first {
 		t.Fatal("changed content must yield a new inode generation")
 	}
-	if attr := stableAttrFor(store.Entry{FSID: "not-numeric"}); attr.Ino <= 1 || attr.Reserved() {
-		t.Fatalf("hashed inode must not be reserved: %#v", attr)
-	}
 	var _ goFs.StableAttr = first
+}
+
+// 网盘改名不会改变 fsid，但路径变了：必须得到不同的 inode，
+// 否则 go-fuse 会复用记录着旧路径的旧节点。
+func TestStableAttrChangesWhenPathChangesWithSameFSID(t *testing.T) {
+	oldDir := store.Entry{FSID: "50", Path: "/Videos/洛奇1（1976）内嵌简英双语字幕 1080P", IsDir: true}
+	newDir := store.Entry{FSID: "50", Path: "/Videos/洛奇1", IsDir: true}
+	if stableAttrFor(oldDir).Ino == stableAttrFor(newDir).Ino {
+		t.Fatal("renamed directory must not share an inode with its old name")
+	}
 }
 
 func TestNegativeCacheIsInitializedForConcurrentUse(t *testing.T) {
@@ -201,5 +212,35 @@ func TestDirModeGrantsWriteOnlyWhenDeleteEnabled(t *testing.T) {
 	open := NewFilesystem(nil, nil, nil, "/")
 	if got := open.dirMode(); got != 0755 {
 		t.Fatalf("default dir mode = %o", got)
+	}
+}
+
+// EIO 不能静默：日志里必须能看到操作、路径、fsid 和原因，方便排查。
+func TestEIOFailuresAreLoggedWithPathAndCause(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(previous)
+
+	dbStore, err := store.Open(testDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := seedLoadedDir(t, dbStore, 0)
+	client := &listErrorClient{err: errors.New("baidu list failed: code=-9")}
+	fs := NewFilesystem(dbStore, remote.NewReader(client), nil, "/")
+	node := &entryNode{Filesystem: fs, entry: dir}
+
+	if _, errno := node.Readdir(context.Background()); errno != syscall.EIO {
+		t.Fatalf("expected EIO, got %v", errno)
+	}
+	if _, errno := node.Lookup(context.Background(), "a.mkv", nil); errno != syscall.EIO {
+		t.Fatalf("expected EIO, got %v", errno)
+	}
+	logged := output.String()
+	for _, want := range []string{"fuse readdir failed", "fuse lookup a.mkv failed", `path="/movies"`, `fsid="1"`, "code=-9"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log missing %q:\n%s", want, logged)
+		}
 	}
 }
