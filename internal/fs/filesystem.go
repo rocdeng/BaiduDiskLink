@@ -29,6 +29,7 @@ type Filesystem struct {
 	stream       *stream.Manager
 	negative     *cache.NegativeCache
 	ttl          time.Duration
+	staleWait    time.Duration
 	primaryGID   uint32
 	gids         map[uint32]struct{}
 	rootPath     string
@@ -48,12 +49,17 @@ type refreshFlight struct {
 	err  error
 }
 
-// DefaultMetadataTTL：目录内容缓存的新鲜期。过期后先返回旧数据并在后台刷新，不阻塞 FUSE 调用。
+// DefaultMetadataTTL：目录内容缓存的新鲜期。过期后等待后台刷新不超过 defaultStaleRefreshWait，
+// 超时先返回旧数据，避免阻塞播放/浏览。
 const DefaultMetadataTTL = 5 * time.Minute
 
 const (
 	slowFuseReadThreshold  = 300 * time.Millisecond
 	readDiagnosticInterval = 5 * time.Second
+	// defaultStaleRefreshWait：过期目录首次访问时最多等待刷新完成的时间。
+	// 百度 list 通常一秒内返回，等待能让 Emby 一次扫描就拿到新文件；
+	// 超时则回退旧数据，刷新继续在后台完成。
+	defaultStaleRefreshWait = 2 * time.Second
 )
 
 type readDiagnosticWindow struct {
@@ -91,6 +97,7 @@ func NewFilesystemWithStream(st *store.Store, r *remote.Reader, streamManager *s
 		stream:     streamManager,
 		negative:   cache.NewNegativeCache(30 * time.Second),
 		ttl:        DefaultMetadataTTL,
+		staleWait:  defaultStaleRefreshWait,
 		primaryGID: primary,
 		gids:       out,
 		rootPath:   rootPath,
@@ -318,7 +325,8 @@ func (f *Filesystem) freshness(dirPath string) (dirFreshness, error) {
 }
 
 // ensureDirLoaded 实现 stale-while-revalidate：
-// 未加载过的目录同步拉取；已过期的目录立即返回旧数据，后台异步刷新。
+// 未加载过的目录同步拉取；已过期的目录最多等待 staleWait 让刷新完成（Emby 一次扫描即可看到新文件），
+// 超时则先返回旧数据，刷新继续在后台完成，不长时间阻塞 FUSE 调用。
 func (f *Filesystem) ensureDirLoaded(dirPath, fsid string, isRoot bool) error {
 	state, err := f.freshness(dirPath)
 	if err != nil {
@@ -334,11 +342,28 @@ func (f *Filesystem) ensureDirLoaded(dirPath, fsid string, isRoot bool) error {
 	case dirMissing:
 		return f.refreshCoalesced(dirPath, refresh, true)
 	case dirStale:
+		wait := f.staleWait
+		if wait <= 0 {
+			wait = defaultStaleRefreshWait
+		}
+		done := make(chan error, 1)
 		go func() {
-			if err := f.refreshCoalesced(dirPath, refresh, false); err != nil {
+			done <- f.refreshCoalesced(dirPath, refresh, true)
+		}()
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			if err != nil {
 				log.Printf("background refresh %q failed: %v", dirPath, err)
 			}
-		}()
+		case <-timer.C:
+			go func() {
+				if err := <-done; err != nil {
+					log.Printf("background refresh %q failed: %v", dirPath, err)
+				}
+			}()
+		}
 	}
 	return nil
 }

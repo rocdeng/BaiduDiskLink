@@ -48,7 +48,7 @@ func seedLoadedDir(t *testing.T, dbStore *store.Store, expiresAt int64) store.En
 	return dir
 }
 
-func TestStaleDirectoryServesCachedChildrenWithoutBlocking(t *testing.T) {
+func TestStaleDirectoryFallsBackToCachedChildrenWhenRefreshIsSlow(t *testing.T) {
 	dbStore, err := store.Open(testDB(t))
 	if err != nil {
 		t.Fatal(err)
@@ -57,20 +57,28 @@ func TestStaleDirectoryServesCachedChildrenWithoutBlocking(t *testing.T) {
 	client := &slowListClient{release: make(chan struct{})}
 	defer close(client.release)
 	fs := NewFilesystem(dbStore, remote.NewReader(client), nil, "/")
+	fs.staleWait = 100 * time.Millisecond
 	node := &entryNode{Filesystem: fs, entry: dir}
 
-	done := make(chan syscall.Errno, 1)
-	go func() {
-		_, errno := node.Readdir(context.Background())
-		done <- errno
-	}()
-	select {
-	case errno := <-done:
+	started := time.Now()
+	stream, errno := node.Readdir(context.Background())
+	if errno != 0 {
+		t.Fatalf("unexpected errno %v", errno)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("stale directory read blocked too long: %s", elapsed)
+	}
+	var names []string
+	for stream.HasNext() {
+		entry, errno := stream.Next()
 		if errno != 0 {
-			t.Fatalf("unexpected errno %v", errno)
+			t.Fatalf("unexpected next errno %v", errno)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("stale directory read blocked on remote List")
+		names = append(names, entry.Name)
+	}
+	stream.Close()
+	if len(names) != 1 || names[0] != "a.mkv" {
+		t.Fatalf("expected cached children while refresh is slow, got %v", names)
 	}
 	deadline := time.Now().Add(time.Second)
 	for client.calls.Load() == 0 && time.Now().Before(deadline) {
@@ -78,6 +86,43 @@ func TestStaleDirectoryServesCachedChildrenWithoutBlocking(t *testing.T) {
 	}
 	if client.calls.Load() != 1 {
 		t.Fatalf("expected one background refresh, got %d", client.calls.Load())
+	}
+}
+
+// 过期目录首次访问会短暂等待刷新，刷新完成后即可拿到新增条目（Emby 一次扫描就能看到新文件）。
+func TestStaleDirectoryWaitsForRefreshBeforeReturning(t *testing.T) {
+	dbStore, err := store.Open(testDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := seedLoadedDir(t, dbStore, time.Now().Add(-time.Minute).Unix())
+	client := &slowListClient{
+		release: make(chan struct{}),
+		entries: []baidu.RemoteEntry{{FSID: "3", ServerName: "new.mkv", Path: "/movies/new.mkv", Size: 5}},
+	}
+	fs := NewFilesystem(dbStore, remote.NewReader(client), nil, "/")
+	fs.staleWait = time.Second
+	node := &entryNode{Filesystem: fs, entry: dir}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		close(client.release)
+	}()
+
+	stream, errno := node.Readdir(context.Background())
+	if errno != 0 {
+		t.Fatalf("unexpected errno %v", errno)
+	}
+	var names []string
+	for stream.HasNext() {
+		entry, errno := stream.Next()
+		if errno != 0 {
+			t.Fatalf("unexpected next errno %v", errno)
+		}
+		names = append(names, entry.Name)
+	}
+	stream.Close()
+	if len(names) != 1 || names[0] != "new.mkv" {
+		t.Fatalf("expected refreshed children, got %v", names)
 	}
 }
 
